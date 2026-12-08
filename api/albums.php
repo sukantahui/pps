@@ -169,7 +169,7 @@ function fetchSubfoldersFromEmbedded(string $rootFolderId): array
     return $folders;
 }
 
-function fetchAlbumEntriesFromEmbedded(string $folderId): array
+function fetchEmbeddedAlbumOnce(string $folderId): array
 {
     $url = 'https://drive.google.com/embeddedfolderview?id=' . urlencode($folderId) . '&_nc=' . time() . '#list';
     $html = httpGetText($url);
@@ -180,6 +180,7 @@ function fetchAlbumEntriesFromEmbedded(string $folderId): array
     $blocks = explode('<div class="flip-entry"', $html);
     $seen = [];
     $images = [];
+    $nestedFolders = [];
     $configJsonId = '';
     $configJsonName = '';
     $configPriority = 0;
@@ -192,9 +193,6 @@ function fetchAlbumEntriesFromEmbedded(string $folderId): array
         if (!preg_match('/<div class="flip-entry-title">([^<]+)<\/div>/', $block, $titleMatch)) {
             continue;
         }
-        if (strpos($block, '/drive/folders/') !== false || strpos($block, 'aria-label="Folder"') !== false) {
-            continue;
-        }
 
         $id = $idMatch[1];
         if ($id === $folderId || isset($seen[$id])) {
@@ -203,6 +201,15 @@ function fetchAlbumEntriesFromEmbedded(string $folderId): array
         $seen[$id] = true;
 
         $cleanName = trim(decodeHtml($titleMatch[1]));
+
+        if (strpos($block, '/drive/folders/') !== false || strpos($block, 'aria-label="Folder"') !== false) {
+            $nestedFolders[] = [
+                'id' => $id,
+                'name' => $cleanName !== '' ? $cleanName : $id,
+            ];
+            continue;
+        }
+
         $priority = getConfigJsonPriority($cleanName);
         if ($priority > 0) {
             if ($priority >= $configPriority) {
@@ -225,6 +232,60 @@ function fetchAlbumEntriesFromEmbedded(string $folderId): array
 
     return [
         'images' => $images,
+        'nestedFolders' => $nestedFolders,
+        'configJsonId' => $configJsonId,
+        'configJsonName' => $configJsonName,
+    ];
+}
+
+function fetchAlbumEntriesFromEmbedded(string $folderId): array
+{
+    $allImages = [];
+    $seenFileIds = [];
+    $visitedFolders = [];
+    $configJsonId = '';
+    $configJsonName = '';
+
+    $walk = static function (string $currentId, string $sectionName, int $depth) use (
+        &$walk,
+        &$allImages,
+        &$seenFileIds,
+        &$visitedFolders,
+        &$configJsonId,
+        &$configJsonName
+    ): void {
+        if ($depth > 4 || isset($visitedFolders[$currentId])) {
+            return;
+        }
+        $visitedFolders[$currentId] = true;
+
+        $result = fetchEmbeddedAlbumOnce($currentId);
+        if ($depth === 0 && $result['configJsonId'] !== '') {
+            $configJsonId = $result['configJsonId'];
+            $configJsonName = $result['configJsonName'];
+        }
+
+        foreach ($result['images'] as $file) {
+            if (isset($seenFileIds[$file['id']])) {
+                continue;
+            }
+            $seenFileIds[$file['id']] = true;
+            if ($sectionName !== '') {
+                $file['section'] = $sectionName;
+            }
+            $allImages[] = $file;
+        }
+
+        foreach ($result['nestedFolders'] as $sub) {
+            $nextSection = $sectionName !== '' ? ($sectionName . ' / ' . $sub['name']) : $sub['name'];
+            $walk($sub['id'], $nextSection, $depth + 1);
+        }
+    };
+
+    $walk($folderId, '', 0);
+
+    return [
+        'images' => $allImages,
         'configJsonId' => $configJsonId,
         'configJsonName' => $configJsonName,
     ];
@@ -378,7 +439,7 @@ try {
         foreach ($files as $idx => $file) {
             $id = $file['id'];
             $fallbackName = 'Frame ' . str_pad((string) ($idx + 1), 2, '0', STR_PAD_LEFT);
-            $photos[] = [
+            $photoItem = [
                 'id' => $id,
                 'name' => $file['name'] ?: $fallbackName,
                 'index' => $idx,
@@ -388,6 +449,10 @@ try {
                 'fallbackUrl' => 'https://drive.google.com/thumbnail?id=' . $id . '&sz=w1000',
                 'downloadUrl' => 'https://drive.google.com/uc?export=download&id=' . $id,
             ];
+            if (!empty($file['section'])) {
+                $photoItem['section'] = (string) $file['section'];
+            }
+            $photos[] = $photoItem;
         }
 
         $namedCover = !empty($merged['coverPhotoName'])
