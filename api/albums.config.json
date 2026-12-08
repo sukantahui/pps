@@ -1,0 +1,32 @@
+{
+  "studioName": "Penta Prism Studio",
+  "rootFolderUrl": "https://drive.google.com/drive/folders/1IaU1_zv-jz9v6yMIQ35xhhTeCVEtczyt?usp=sharing",
+  "albums": [
+    {
+      "id": "supriya-ray",
+      "slug": "supriya-ray",
+      "albumName": "Supriya Ray",
+      "category": "Portrait & Editorial",
+      "date": "2026",
+      "location": "Studio Archive",
+      "description": "Curated photographic collection from Penta Prism Studio featuring light, expression, and timeless portraiture.",
+      "driveFolderUrl": "https://drive.google.com/drive/folders/1gslzvWiHGGAvvlkFO_ip9-qoADVjjYmY?usp=sharing",
+      "coverFileId": "",
+      "accessKey": "7003756860",
+      "featured": true
+    },
+    {
+      "id": "ritaja-ghosh",
+      "slug": "ritaja-ghosh",
+      "albumName": "Ritaja Ghosh",
+      "category": "Portrait & Editorial",
+      "date": "2026",
+      "location": "Studio Archive",
+      "description": "Curated photographic series from Penta Prism Studio celebrating natural expression and composed framing.",
+      "driveFolderUrl": "https://drive.google.com/drive/folders/1l4jLAu8tvVVg1-qeO7XClwVsFGd4L9iZ?usp=sharing",
+      "coverFileId": "",
+      "accessKey": "",
+      "featured": true
+    }
+  ]
+}
