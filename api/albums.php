@@ -4,10 +4,10 @@ declare(strict_types=1);
 header('Content-Type: application/json; charset=utf-8');
 
 $forceRefresh = isset($_GET['refresh']) && $_GET['refresh'] === '1';
-header('Cache-Control: ' . ($forceRefresh ? 'no-store' : 'public, max-age=30'));
+header('Cache-Control: ' . ($forceRefresh ? 'no-store' : 'public, max-age=1200'));
 
 $cacheFile = sys_get_temp_dir() . '/pps_albums_manifest_cache.json';
-$cacheTtlSeconds = 30;
+$cacheTtlSeconds = 1200; // 20 minutes
 
 if (!$forceRefresh && is_file($cacheFile) && (time() - filemtime($cacheFile)) < $cacheTtlSeconds) {
     $cached = @file_get_contents($cacheFile);
@@ -307,15 +307,44 @@ function sanitizeRemoteMeta(array $remoteMeta, string $configJsonName, array $ba
     return $cleaned;
 }
 
-function findPhotoByCoverName(array $photos, string $coverPhotoName): ?array
+function matchesCoverFolder(?string $section, string $coverPhotoFolder): bool
+{
+    $folder = strtolower(trim($coverPhotoFolder));
+    if ($folder === '') {
+        return true;
+    }
+    $sec = strtolower(trim((string) $section));
+    if ($sec === '') {
+        return false;
+    }
+    return $sec === $folder
+        || substr($sec, -strlen('/ ' . $folder)) === '/ ' . $folder
+        || substr($sec, -strlen('/' . $folder)) === '/' . $folder;
+}
+
+function findPhotoByCoverName(array $photos, string $coverPhotoName, string $coverPhotoFolder = ''): ?array
 {
     $target = strtolower(trim($coverPhotoName));
+    $folder = strtolower(trim($coverPhotoFolder));
+    $pool = $folder !== ''
+        ? array_values(array_filter($photos, static fn($p) => matchesCoverFolder($p['section'] ?? null, $folder)))
+        : $photos;
+
     if ($target === '') {
-        return null;
+        if ($folder === '' || count($pool) === 0) {
+            return null;
+        }
+        foreach ($pool as $p) {
+            if (isCoverFilename($p['name'])) {
+                return $p;
+            }
+        }
+        return $pool[0];
     }
+
     $targetStem = preg_replace('/\.[^.]+$/', '', $target) ?? $target;
 
-    foreach ($photos as $photo) {
+    foreach ($pool as $photo) {
         $name = strtolower(trim((string) ($photo['name'] ?? '')));
         $stem = preg_replace('/\.[^.]+$/', '', $name) ?? $name;
         if ($name === $target || $stem === $targetStem || $stem === $targetStem . '_cover') {
@@ -455,8 +484,13 @@ try {
             $photos[] = $photoItem;
         }
 
-        $namedCover = !empty($merged['coverPhotoName'])
-            ? findPhotoByCoverName($photos, (string) $merged['coverPhotoName'])
+        $hasCoverHint = !empty($merged['coverPhotoName']) || !empty($merged['coverPhotoFolder']);
+        $namedCover = $hasCoverHint
+            ? findPhotoByCoverName(
+                $photos,
+                (string) ($merged['coverPhotoName'] ?? ''),
+                (string) ($merged['coverPhotoFolder'] ?? '')
+            )
             : null;
         $suffixCover = null;
         foreach ($photos as $p) {
