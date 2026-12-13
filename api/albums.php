@@ -587,8 +587,16 @@ try {
         }
         $seenRoots[$rootFolderId] = true;
         try {
-            $subfolders = fetchSubfoldersFromEmbedded($rootFolderId);
-            foreach ($subfolders as $folder) {
+            $topLevel = fetchEmbeddedAlbumOnce($rootFolderId);
+            $foldersToAdd = $topLevel['nestedFolders'];
+            if (count($topLevel['imageFiles']) > 0 || $topLevel['configJsonId'] !== '') {
+                $directTitle = fetchDriveFolderTitle($rootFolderId);
+                $foldersToAdd = [[
+                    'id' => $rootFolderId,
+                    'name' => $directTitle !== '' ? $directTitle : $rootFolderId,
+                ]];
+            }
+            foreach ($foldersToAdd as $folder) {
                 if (isset($seenExplicitFolders[$folder['id']])) {
                     continue;
                 }
