@@ -18,7 +18,10 @@ if (!$forceRefresh && is_file($cacheFile) && (time() - filemtime($cacheFile)) < 
     }
 }
 
-function httpGetText(string $url): ?string
+/**
+ * @return array{status: int, body: ?string}
+ */
+function httpGetWithStatus(string $url): array
 {
     if (function_exists('curl_init')) {
         $ch = curl_init($url);
@@ -36,9 +39,16 @@ function httpGetText(string $url): ?string
         ]);
         $body = curl_exec($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $finalUrl = (string) curl_getinfo($ch, CURLINFO_EFFECTIVE_URL);
         curl_close($ch);
+        if ($status === 401 || $status === 403 || str_contains($finalUrl, 'accounts.google.com')) {
+            return ['status' => $status >= 400 ? $status : 401, 'body' => null];
+        }
         if ($body !== false && $status >= 200 && $status < 400) {
-            return (string) $body;
+            return ['status' => $status, 'body' => (string) $body];
+        }
+        if ($status >= 400) {
+            return ['status' => $status, 'body' => null];
         }
     }
 
@@ -48,16 +58,36 @@ function httpGetText(string $url): ?string
                 'method' => 'GET',
                 'timeout' => 20,
                 'follow_location' => 1,
+                'ignore_errors' => true,
                 'header' => "User-Agent: Mozilla/5.0\r\nCache-Control: no-cache\r\n",
             ],
         ]);
+        $http_response_header = [];
         $body = @file_get_contents($url, false, $ctx);
-        if ($body !== false) {
-            return (string) $body;
+        $fopenStatus = 0;
+        foreach ($http_response_header as $hdr) {
+            if (preg_match('/^HTTP\/\S+\s+(\d{3})/i', $hdr, $m)) {
+                $fopenStatus = (int) $m[1];
+            }
+        }
+        if ($fopenStatus === 401 || $fopenStatus === 403 || (is_string($body) && str_contains($body, 'accounts.google.com/v3/signin'))) {
+            return ['status' => $fopenStatus >= 400 ? $fopenStatus : 401, 'body' => null];
+        }
+        if ($body !== false && $fopenStatus >= 200 && $fopenStatus < 400) {
+            return ['status' => $fopenStatus, 'body' => (string) $body];
+        }
+        if ($fopenStatus >= 400) {
+            return ['status' => $fopenStatus, 'body' => null];
         }
     }
 
-    return null;
+    return ['status' => 0, 'body' => null];
+}
+
+function httpGetText(string $url): ?string
+{
+    $res = httpGetWithStatus($url);
+    return $res['body'];
 }
 
 function extractFolderId(?string $urlOrId): string
@@ -202,6 +232,14 @@ function isNonImageFile(?string $name): bool
     return (bool) preg_match('/\.(?:json|txt|md|pdf|zip|rar|csv|xml|html|ds_store)$/i', trim($name));
 }
 
+function isVideoFilename(?string $name): bool
+{
+    if (!$name) {
+        return false;
+    }
+    return (bool) preg_match('/\.(?:mp4|mov|m4v|webm|mkv|avi|wmv|flv|3gp|mts|m2ts|mpeg|mpg|ogv)$/i', trim($name));
+}
+
 function resolveProtection(array $entry): array
 {
     $key = trim((string) ($entry['accessKey'] ?? ''));
@@ -260,9 +298,13 @@ function fetchEmbeddedAlbumOnce(string $folderId, ?callable $priorityFn = null):
 {
     $priorityResolver = $priorityFn ?? 'getConfigJsonPriority';
     $url = 'https://drive.google.com/embeddedfolderview?id=' . urlencode($folderId) . '&_nc=' . time() . '#list';
-    $html = httpGetText($url);
+    $res = httpGetWithStatus($url);
+    $html = $res['body'];
     if ($html === null) {
-        throw new RuntimeException('Failed to fetch album Drive folder.');
+        if ($res['status'] === 401 || $res['status'] === 403) {
+            throw new RuntimeException('Google Drive folder ' . $folderId . ' is private/restricted (HTTP ' . $res['status'] . ') — set sharing to "Anyone with the link -> Viewer".');
+        }
+        throw new RuntimeException('Failed to fetch Google Drive folder ' . $folderId . '.');
     }
 
     $blocks = explode('<div class="flip-entry"', $html);
@@ -312,10 +354,15 @@ function fetchEmbeddedAlbumOnce(string $folderId, ?callable $priorityFn = null):
             continue;
         }
 
-        $images[] = [
+        $isVideoEntry = strpos($block, 'type/video/') !== false || isVideoFilename($cleanName);
+        $entryItem = [
             'id' => $id,
             'name' => $cleanName !== '' ? $cleanName : null,
         ];
+        if ($isVideoEntry) {
+            $entryItem['mediaType'] = 'video';
+        }
+        $images[] = $entryItem;
     }
 
     return [
@@ -510,6 +557,7 @@ try {
     $autoDiscoveredRoots = [];
     $seenExplicitFolders = [];
     $usedSlugs = [];
+    $syncWarnings = [];
 
     foreach ($activeConfig['albums'] ?? [] as $rawItem) {
         $item = normalizeAlbumEntry($rawItem);
@@ -631,7 +679,7 @@ try {
                 ]);
             }
         } catch (Throwable $rootErr) {
-            // Keep explicit distributed entries even if a root folder fails
+            $syncWarnings[] = 'Root folder ' . $rootFolderId . ': ' . $rootErr->getMessage();
         }
     }
 
@@ -645,6 +693,7 @@ try {
             continue;
         }
 
+        try {
         $folderData = fetchAlbumEntriesFromEmbedded($folderId);
         $remoteMeta = [];
         if ($folderData['configJsonId'] !== '') {
@@ -680,9 +729,11 @@ try {
         foreach ($files as $idx => $file) {
             $id = $file['id'];
             $fallbackName = 'Frame ' . str_pad((string) ($idx + 1), 2, '0', STR_PAD_LEFT);
+            $photoName = $file['name'] ?: $fallbackName;
+            $isVideo = ($file['mediaType'] ?? '') === 'video' || isVideoFilename($photoName);
             $photoItem = [
                 'id' => $id,
-                'name' => $file['name'] ?: $fallbackName,
+                'name' => $photoName,
                 'index' => $idx,
                 'thumbUrl' => 'https://lh3.googleusercontent.com/d/' . $id . '=w800',
                 'mediumUrl' => 'https://lh3.googleusercontent.com/d/' . $id . '=w1200',
@@ -690,6 +741,10 @@ try {
                 'fallbackUrl' => 'https://drive.google.com/thumbnail?id=' . $id . '&sz=w1000',
                 'downloadUrl' => 'https://drive.google.com/uc?export=download&id=' . $id,
             ];
+            if ($isVideo) {
+                $photoItem['mediaType'] = 'video';
+                $photoItem['previewUrl'] = 'https://drive.google.com/file/d/' . $id . '/preview';
+            }
             if (!empty($file['section'])) {
                 $photoItem['section'] = (string) $file['section'];
             }
@@ -711,9 +766,16 @@ try {
                 break;
             }
         }
+        $firstImageId = $photos[0]['id'] ?? '';
+        foreach ($photos as $p) {
+            if (($p['mediaType'] ?? 'image') !== 'video') {
+                $firstImageId = $p['id'];
+                break;
+            }
+        }
         $coverFileId = $namedCover['id']
             ?? $suffixCover['id']
-            ?? (!empty($merged['coverFileId']) ? (string) $merged['coverFileId'] : ($photos[0]['id'] ?? ''));
+            ?? (!empty($merged['coverFileId']) ? (string) $merged['coverFileId'] : $firstImageId);
         $coverUrl = $coverFileId !== '' ? 'https://lh3.googleusercontent.com/d/' . $coverFileId . '=w1200' : '';
 
         $highlights = [];
@@ -770,6 +832,9 @@ try {
         }
 
         $syncedAlbums[] = array_merge($albumObj, $protection);
+        } catch (Throwable $albumErr) {
+            $syncWarnings[] = 'Skipped "' . ($baseName !== '' ? $baseName : $folderId) . '" (' . $folderId . '): ' . $albumErr->getMessage();
+        }
     }
 
     if (count($syncedAlbums) === 0 && (count($albumEntries) > 0 || count($rootFolderCandidates) > 0)) {
@@ -792,6 +857,9 @@ try {
         'generatedAt' => gmdate('c'),
         'albums' => $syncedAlbums,
     ];
+    if (count($syncWarnings) > 0) {
+        $manifest['warnings'] = $syncWarnings;
+    }
 
     $jsonOut = json_encode($manifest, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
     if ($jsonOut === false) {
