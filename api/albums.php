@@ -1,6 +1,7 @@
 <?php
 declare(strict_types=1);
 
+@ini_set('display_errors', '0');
 header('Content-Type: application/json; charset=utf-8');
 
 $forceRefresh = isset($_GET['refresh']) && $_GET['refresh'] === '1';
@@ -531,7 +532,7 @@ try {
         if ($isBareLinkEntry) {
             try {
                 $probe = fetchEmbeddedAlbumOnce($fId);
-                if (count($probe['imageFiles']) === 0 && $probe['configJsonId'] === '' && count($probe['nestedFolders']) > 0) {
+                if (count($probe['images'] ?? []) === 0 && ($probe['configJsonId'] ?? '') === '' && count($probe['nestedFolders'] ?? []) > 0) {
                     $autoDiscoveredRoots[] = $fId;
                     continue;
                 }
@@ -588,8 +589,8 @@ try {
         $seenRoots[$rootFolderId] = true;
         try {
             $topLevel = fetchEmbeddedAlbumOnce($rootFolderId);
-            $foldersToAdd = $topLevel['nestedFolders'];
-            if (count($topLevel['imageFiles']) > 0 || $topLevel['configJsonId'] !== '') {
+            $foldersToAdd = $topLevel['nestedFolders'] ?? [];
+            if (count($topLevel['images'] ?? []) > 0 || ($topLevel['configJsonId'] ?? '') !== '') {
                 $directTitle = fetchDriveFolderTitle($rootFolderId);
                 $foldersToAdd = [[
                     'id' => $rootFolderId,
@@ -712,7 +713,7 @@ try {
         }
         $coverFileId = $namedCover['id']
             ?? $suffixCover['id']
-            ?? ($merged['coverFileId'] ?: ($photos[0]['id'] ?? ''));
+            ?? (!empty($merged['coverFileId']) ? (string) $merged['coverFileId'] : ($photos[0]['id'] ?? ''));
         $coverUrl = $coverFileId !== '' ? 'https://lh3.googleusercontent.com/d/' . $coverFileId . '=w1200' : '';
 
         $highlights = [];
@@ -769,6 +770,21 @@ try {
         }
 
         $syncedAlbums[] = array_merge($albumObj, $protection);
+    }
+
+    if (count($syncedAlbums) === 0 && (count($albumEntries) > 0 || count($rootFolderCandidates) > 0)) {
+        if (is_file($cacheFile)) {
+            $fallbackCached = @file_get_contents($cacheFile);
+            if ($fallbackCached !== false && $fallbackCached !== '') {
+                echo $fallbackCached;
+                exit;
+            }
+        }
+        http_response_code(502);
+        echo json_encode([
+            'error' => 'No albums resolved from Google Drive; keeping client cached manifest.',
+        ]);
+        exit;
     }
 
     $manifest = [
