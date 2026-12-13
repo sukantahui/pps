@@ -82,6 +82,74 @@ function decodeHtml(string $value): string
     return html_entity_decode($value, ENT_QUOTES | ENT_HTML5, 'UTF-8');
 }
 
+/**
+ * @param mixed $rawItem
+ * @return array<string, mixed>
+ */
+function normalizeAlbumEntry(mixed $rawItem): array
+{
+    if (is_string($rawItem)) {
+        $url = trim($rawItem);
+        return $url !== '' ? ['driveFolderUrl' => $url] : [];
+    }
+    if (!is_array($rawItem) || array_is_list($rawItem)) {
+        return [];
+    }
+    $url = trim((string) ($rawItem['driveFolderUrl'] ?? $rawItem['folderUrl'] ?? $rawItem['url'] ?? $rawItem['link'] ?? ''));
+    $id = trim((string) ($rawItem['driveFolderId'] ?? $rawItem['folderId'] ?? ''));
+    if ($url !== '') {
+        $rawItem['driveFolderUrl'] = $url;
+    }
+    if ($id !== '') {
+        $rawItem['driveFolderId'] = $id;
+    }
+    return $rawItem;
+}
+
+function fetchDriveFolderTitle(string $folderId): string
+{
+    if ($folderId === '') {
+        return '';
+    }
+    $html = httpGetText('https://drive.google.com/drive/folders/' . urlencode($folderId) . '?_nc=' . time());
+    if ($html === null) {
+        return '';
+    }
+    if (preg_match('/<title>([^<]+)<\/title>/i', $html, $m)) {
+        $cleaned = preg_replace('/\s*(?:-|–|—)\s*Google Drive\s*$/i', '', decodeHtml($m[1])) ?? $m[1];
+        return trim($cleaned);
+    }
+    return '';
+}
+
+/**
+ * @param array<string, mixed> $cfg
+ * @return array<int, string>
+ */
+function collectRootFolderCandidates(array $cfg): array
+{
+    $candidates = [];
+    $listKeys = ['rootFolderUrls', 'rootFolders', 'folders', 'folderUrls', 'folderLinks', 'albumFolders'];
+    foreach ($listKeys as $key) {
+        if (!empty($cfg[$key]) && is_array($cfg[$key])) {
+            foreach ($cfg[$key] as $u) {
+                $norm = normalizeAlbumEntry($u);
+                $val = trim((string) ($norm['driveFolderId'] ?? $norm['driveFolderUrl'] ?? ''));
+                if ($val !== '') {
+                    $candidates[] = $val;
+                }
+            }
+        }
+    }
+    if (!empty($cfg['rootFolderId']) || !empty($cfg['rootFolderUrl'])) {
+        $val = trim((string) ($cfg['rootFolderId'] ?? $cfg['rootFolderUrl']));
+        if ($val !== '') {
+            $candidates[] = $val;
+        }
+    }
+    return $candidates;
+}
+
 function isCoverFilename(?string $name): bool
 {
     if (!$name) {
@@ -99,6 +167,24 @@ function getConfigJsonPriority(?string $name): int
         return 3;
     }
     if ($lower === 'album.sample.json') {
+        return 2;
+    }
+    if ($lower !== '' && substr($lower, -5) === '.json') {
+        return 1;
+    }
+    return 0;
+}
+
+function getRegistryJsonPriority(?string $name): int
+{
+    $lower = strtolower(trim((string) $name));
+    if ($lower === 'albums.json') {
+        return 5;
+    }
+    if ($lower === 'album_details.json' || $lower === 'albums.config.json') {
+        return 4;
+    }
+    if ($lower === 'album.json') {
         return 2;
     }
     if ($lower !== '' && substr($lower, -5) === '.json') {
@@ -169,8 +255,9 @@ function fetchSubfoldersFromEmbedded(string $rootFolderId): array
     return $folders;
 }
 
-function fetchEmbeddedAlbumOnce(string $folderId): array
+function fetchEmbeddedAlbumOnce(string $folderId, ?callable $priorityFn = null): array
 {
+    $priorityResolver = $priorityFn ?? 'getConfigJsonPriority';
     $url = 'https://drive.google.com/embeddedfolderview?id=' . urlencode($folderId) . '&_nc=' . time() . '#list';
     $html = httpGetText($url);
     if ($html === null) {
@@ -210,7 +297,7 @@ function fetchEmbeddedAlbumOnce(string $folderId): array
             continue;
         }
 
-        $priority = getConfigJsonPriority($cleanName);
+        $priority = (int) $priorityResolver($cleanName);
         if ($priority > 0) {
             if ($priority >= $configPriority) {
                 $configPriority = $priority;
@@ -381,49 +468,165 @@ try {
     }
 
     $overridesByFolderId = [];
-    foreach ($config['albums'] ?? [] as $item) {
+    foreach ($config['albums'] ?? [] as $rawOverride) {
+        $item = normalizeAlbumEntry($rawOverride);
+        if (count($item) === 0) {
+            continue;
+        }
         $fId = extractFolderId($item['driveFolderId'] ?? $item['driveFolderUrl'] ?? '');
         if ($fId !== '') {
             $overridesByFolderId[$fId] = $item;
         }
     }
 
-    $albumEntries = $config['albums'] ?? [];
-    $rootFolderId = extractFolderId($config['rootFolderId'] ?? $config['rootFolderUrl'] ?? '');
-    if ($rootFolderId !== '') {
-        $subfolders = fetchSubfoldersFromEmbedded($rootFolderId);
-        $usedSlugs = [];
-        $albumEntries = [];
-        foreach ($subfolders as $folder) {
-            $override = $overridesByFolderId[$folder['id']] ?? [];
-            $baseSlug = (string) ($override['slug'] ?? '');
-            if ($baseSlug === '') {
-                $baseSlug = slugifyName($folder['name']);
+    $activeConfig = $config;
+    $registryFolderId = extractFolderId($config['registryFolderId'] ?? $config['registryFolderUrl'] ?? '');
+    if ($registryFolderId !== '') {
+        try {
+            $regFolderData = fetchEmbeddedAlbumOnce($registryFolderId, 'getRegistryJsonPriority');
+            if ($regFolderData['configJsonId'] !== '') {
+                $regUrl = 'https://drive.google.com/uc?export=download&id=' . urlencode($regFolderData['configJsonId']) . '&_nc=' . time();
+                $regRaw = httpGetText($regUrl);
+                if ($regRaw !== null) {
+                    $decodedReg = json_decode(ltrim($regRaw, "\xEF\xBB\xBF"), true);
+                    if (is_array($decodedReg)) {
+                        $regObj = array_is_list($decodedReg) ? ['albums' => $decodedReg] : $decodedReg;
+                        $hasAlbumsList = isset($regObj['albums']) && is_array($regObj['albums']);
+                        $hasRootsList = count(collectRootFolderCandidates($regObj)) > 0;
+                        if ($hasAlbumsList || $hasRootsList) {
+                            $activeConfig = $regObj;
+                        }
+                    }
+                }
             }
-            if ($baseSlug === '') {
-                $baseSlug = $folder['id'];
-            }
-            $slug = $baseSlug;
-            if (isset($usedSlugs[$slug])) {
-                $slug = $baseSlug . '-' . strtolower(substr($folder['id'], 0, 6));
-            }
-            $usedSlugs[$slug] = true;
-
-            $albumEntries[] = array_merge([
-                'id' => $override['id'] ?? $slug,
-                'slug' => $slug,
-                'albumName' => $override['albumName'] ?? $folder['name'],
-                'category' => 'Gallery',
-                'date' => '',
-                'location' => '',
-                'description' => 'Curated photographic series from ' . ($config['studioName'] ?? 'Penta Prism Studio') . '.',
-                'featured' => true,
-            ], $override, [
-                'driveFolderId' => $folder['id'],
-                'driveFolderUrl' => 'https://drive.google.com/drive/folders/' . $folder['id'],
-            ]);
+        } catch (Throwable $regErr) {
+            // Fall back to local albums.config.json cleanly
         }
     }
+
+    $studioName = (string) ($activeConfig['studioName'] ?? $config['studioName'] ?? 'Penta Prism Studio');
+    $explicitEntries = [];
+    $autoDiscoveredRoots = [];
+    $seenExplicitFolders = [];
+    $usedSlugs = [];
+
+    foreach ($activeConfig['albums'] ?? [] as $rawItem) {
+        $item = normalizeAlbumEntry($rawItem);
+        if (count($item) === 0) {
+            continue;
+        }
+        $fId = extractFolderId($item['driveFolderId'] ?? $item['driveFolderUrl'] ?? '');
+        if ($fId === '' && empty($item['id']) && empty($item['albumName']) && empty($item['title'])) {
+            continue;
+        }
+        $localDefault = ($fId !== '' && isset($overridesByFolderId[$fId])) ? $overridesByFolderId[$fId] : [];
+        $mergedCheck = array_merge($localDefault, $item);
+        $isBareLinkEntry = $fId !== ''
+            && empty($mergedCheck['isSingleAlbum'])
+            && empty($mergedCheck['albumName'])
+            && empty($mergedCheck['title'])
+            && empty($mergedCheck['accessKey'])
+            && empty($mergedCheck['accessKeyHash']);
+
+        if ($isBareLinkEntry) {
+            try {
+                $probe = fetchEmbeddedAlbumOnce($fId);
+                if (count($probe['imageFiles']) === 0 && $probe['configJsonId'] === '' && count($probe['nestedFolders']) > 0) {
+                    $autoDiscoveredRoots[] = $fId;
+                    continue;
+                }
+            } catch (Throwable $probeErr) {
+                // Fall through to normal single-album resolution
+            }
+        }
+
+        $localDefault = ($fId !== '' && isset($overridesByFolderId[$fId])) ? $overridesByFolderId[$fId] : [];
+        $mergedItem = array_merge($localDefault, $item);
+        if (empty($mergedItem['accessKey']) && empty($mergedItem['accessKeyHash']) && !empty($localDefault['accessKey'])) {
+            $mergedItem['accessKey'] = $localDefault['accessKey'];
+        }
+        $resolvedAlbumName = trim((string) ($mergedItem['albumName'] ?? $mergedItem['title'] ?? ''));
+        if ($resolvedAlbumName === '' && $fId !== '') {
+            $resolvedAlbumName = fetchDriveFolderTitle($fId);
+            if ($resolvedAlbumName !== '') {
+                $mergedItem['albumName'] = $resolvedAlbumName;
+            }
+        }
+        $baseSlug = (string) ($mergedItem['slug'] ?? '');
+        if ($baseSlug === '') {
+            $baseSlug = slugifyName((string) ($mergedItem['albumName'] ?? $mergedItem['title'] ?? ''));
+        }
+        if ($baseSlug === '') {
+            $baseSlug = $fId !== '' ? $fId : (string) ($mergedItem['id'] ?? 'album');
+        }
+        $slug = $baseSlug;
+        if (isset($usedSlugs[$slug])) {
+            $slug = $baseSlug . '-' . strtolower(substr($fId !== '' ? $fId : 'dup', 0, 6));
+        }
+        $usedSlugs[$slug] = true;
+        $mergedItem['id'] = $mergedItem['id'] ?? $slug;
+        $mergedItem['slug'] = $slug;
+        if ($fId !== '') {
+            $seenExplicitFolders[$fId] = true;
+            $mergedItem['driveFolderId'] = $fId;
+            if (empty($mergedItem['driveFolderUrl'])) {
+                $mergedItem['driveFolderUrl'] = 'https://drive.google.com/drive/folders/' . $fId;
+            }
+        }
+        $explicitEntries[] = $mergedItem;
+    }
+
+    $rootFolderCandidates = array_merge(collectRootFolderCandidates($activeConfig), $autoDiscoveredRoots);
+
+    $discoveredEntries = [];
+    $seenRoots = [];
+    foreach ($rootFolderCandidates as $rootUrl) {
+        $rootFolderId = extractFolderId($rootUrl);
+        if ($rootFolderId === '' || isset($seenRoots[$rootFolderId])) {
+            continue;
+        }
+        $seenRoots[$rootFolderId] = true;
+        try {
+            $subfolders = fetchSubfoldersFromEmbedded($rootFolderId);
+            foreach ($subfolders as $folder) {
+                if (isset($seenExplicitFolders[$folder['id']])) {
+                    continue;
+                }
+                $seenExplicitFolders[$folder['id']] = true;
+                $override = $overridesByFolderId[$folder['id']] ?? [];
+                $baseSlug = (string) ($override['slug'] ?? '');
+                if ($baseSlug === '') {
+                    $baseSlug = slugifyName($folder['name']);
+                }
+                if ($baseSlug === '') {
+                    $baseSlug = $folder['id'];
+                }
+                $slug = $baseSlug;
+                if (isset($usedSlugs[$slug])) {
+                    $slug = $baseSlug . '-' . strtolower(substr($folder['id'], 0, 6));
+                }
+                $usedSlugs[$slug] = true;
+
+                $discoveredEntries[] = array_merge([
+                    'id' => $override['id'] ?? $slug,
+                    'slug' => $slug,
+                    'albumName' => $override['albumName'] ?? $folder['name'],
+                    'category' => 'Gallery',
+                    'date' => '',
+                    'location' => '',
+                    'description' => 'Curated photographic series from ' . $studioName . '.',
+                    'featured' => true,
+                ], $override, [
+                    'driveFolderId' => $folder['id'],
+                    'driveFolderUrl' => 'https://drive.google.com/drive/folders/' . $folder['id'],
+                ]);
+            }
+        } catch (Throwable $rootErr) {
+            // Keep explicit distributed entries even if a root folder fails
+        }
+    }
+
+    $albumEntries = array_merge($explicitEntries, $discoveredEntries);
 
     $syncedAlbums = [];
     foreach ($albumEntries as $entry) {
@@ -439,7 +642,7 @@ try {
             $jsonUrl = 'https://drive.google.com/uc?export=download&id=' . urlencode($folderData['configJsonId']) . '&_nc=' . time();
             $rawJson = httpGetText($jsonUrl);
             if ($rawJson !== null) {
-                $decoded = json_decode($rawJson, true);
+                $decoded = json_decode(ltrim($rawJson, "\xEF\xBB\xBF"), true);
                 if (is_array($decoded)) {
                     $remoteMeta = sanitizeRemoteMeta($decoded, $folderData['configJsonName'], $entry);
                 }
@@ -553,12 +756,15 @@ try {
         if (!empty($merged['photographer'])) {
             $albumObj['photographer'] = (string) $merged['photographer'];
         }
+        if (!empty($merged['driveAccount'])) {
+            $albumObj['driveAccount'] = (string) $merged['driveAccount'];
+        }
 
         $syncedAlbums[] = array_merge($albumObj, $protection);
     }
 
     $manifest = [
-        'studioName' => (string) ($config['studioName'] ?? 'Penta Prism Studio'),
+        'studioName' => $studioName,
         'generatedAt' => gmdate('c'),
         'albums' => $syncedAlbums,
     ];
